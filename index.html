@@ -1,0 +1,664 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>Playable Ad</title>
+    <style>
+      body,
+      html {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background-color: #000;
+        overflow: hidden;
+        touch-action: none;
+      }
+      #game-container {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+      }
+      canvas {
+        display: block;
+      }
+      #cta-btn {
+        position: fixed;
+        top: 12px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 9999;
+        padding: 14px 36px;
+        background: linear-gradient(135deg, #ff6a00, #ee0979);
+        color: #fff;
+        font-size: 18px;
+        font-weight: bold;
+        font-family: sans-serif;
+        border: none;
+        border-radius: 50px;
+        cursor: pointer;
+        box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+        letter-spacing: 1px;
+        pointer-events: all;
+        animation: ctaPulse 1.2s ease-in-out infinite;
+        opacity: 0;
+        transition: opacity 0.5s;
+      }
+      #cta-btn.visible {
+        opacity: 1;
+      }
+      @keyframes ctaPulse {
+        0%   { transform: translateX(-50%) scale(1); }
+        50%  { transform: translateX(-50%) scale(1.07); }
+        100% { transform: translateX(-50%) scale(1); }
+      }
+    </style>
+    <!-- MRAID -->
+    <script>
+      // MRAID mock/setup stub if not natively injected
+      var mraid = window.mraid || {};
+    </script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pixi.js/7.3.2/pixi.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js"></script>
+  </head>
+  <body>
+    <button id="cta-btn" onclick="handleStoreRedirect()">DOWNLOAD NOW</button>
+    <div id="game-container"></div>
+    <script>
+      // ── Meta / Moloco / MRAID CTA handling ──────────────────────
+      function handleStoreRedirect() {
+        var storeUrl =
+          "https://play.google.com/store/apps/details?id=com.example.game";
+
+        // 1. Meta: always attempt FbPlayableAd.onCTAClick() so the
+        //    validator sees the direct call. In the real Meta native webview
+        //    this is what drives the store redirect.
+        try { FbPlayableAd.onCTAClick(); } catch (_) {}
+
+        // 2. MRAID (Moloco / ironSource / Unity Ads etc.) — open via SDK.
+        if (typeof mraid !== "undefined" && mraid.open) {
+          mraid.open(storeUrl);
+          return;
+        }
+
+        // 3. window.open handles the redirect both in the Meta playable
+        //    preview (where FbPlayableAd is only a validation stub and
+        //    doesn't navigate) and in plain-browser testing.
+        window.open(storeUrl, "_blank");
+      }
+
+      // Assets Configuration
+      // Structured to allow easy replacement with Base64 values for a single-file build later.
+      const ASSETS = {
+        bg: "bottle_assets/BG_seg.png",
+        shelf: "bottle_assets/shelf.png",
+        ball: "bottle_assets/ball.png",
+        chair: "bottle_assets/chair.png",
+        imposterData: "bottle_assets/imposter/imposter.json",
+        imposterImg: "bottle_assets/imposter/imposter.png",
+        dustData: "bottle_assets/dust/dust.json",
+        dustImg: "bottle_assets/dust/dust.png",
+        bgMusic: "bottle_assets/audio/bg.mp3",
+        jumpSound: "bottle_assets/audio/jump.mp3",
+      };
+
+      let app;
+      let gameScene;
+      let worldContainer; // New container for scrolling objects
+      let bgSprite;
+      let shelf;
+      let ball;
+      let chair;
+      let imposter;
+      let dustAnim;
+      let ctaCard;
+
+      let bgAudio;
+      let jumpAudio;
+
+      let gameStarted = false;
+      let canRedirect = false;
+
+      function playBackgroundAudio() {
+        if (!bgAudio) return;
+        if (bgAudio.paused) {
+          bgAudio
+            .play()
+            .catch((e) => console.log("Bg audio play prevented:", e));
+        }
+      }
+
+      function playJumpAudio() {
+        if (!jumpAudio) return;
+        const jumpInstance = jumpAudio.cloneNode();
+        jumpInstance.preload = "auto";
+        jumpInstance.playsInline = true;
+        jumpInstance.currentTime = 0;
+        jumpInstance.addEventListener(
+          "ended",
+          () => {
+            if (gameStarted) {
+              playBackgroundAudio();
+            }
+          },
+          { once: true },
+        );
+        jumpInstance
+          .play()
+          .catch((e) => console.log("Jump audio play prevented:", e));
+      }
+
+      async function init() {
+        try {
+          // Try WebGL first; fall back to Canvas2D if WebGL is blocked
+          // (common in sandboxed iframes like Meta's playable preview).
+          const useCanvas = !PIXI.utils.isWebGLSupported();
+          app = new PIXI.Application({
+            resizeTo: window,
+            backgroundColor: 0x000000,
+            resolution: window.devicePixelRatio || 1,
+            autoDensity: true,
+            forceCanvas: useCanvas,
+          });
+          // Extra guard: if the renderer failed to get a GL context, recreate with canvas
+          if (!useCanvas && app.renderer.type === PIXI.RENDERER_TYPE.UNKNOWN) {
+            app.destroy(true);
+            app = new PIXI.Application({
+              resizeTo: window,
+              backgroundColor: 0x000000,
+              resolution: window.devicePixelRatio || 1,
+              autoDensity: true,
+              forceCanvas: true,
+            });
+          }
+          document.getElementById("game-container").appendChild(app.view);
+
+          await loadGameAssets();
+          createScene();
+
+          window.addEventListener("resize", handleResize);
+          app.view.addEventListener("pointerdown", handleInteraction);
+          window.addEventListener("pointerdown", handleInteraction, { passive: true });
+          window.addEventListener("touchstart", handleInteraction, { passive: true });
+          handleResize(); // Initial positioning
+        } catch (e) {
+          console.error("Init failed:", e);
+        }
+      }
+
+
+
+      async function loadGameAssets() {
+        const fetchJson = async (url) => {
+          // Handle inlined data URLs (base64-encoded JSON) without fetch(),
+          // since fetch() on data: URLs is blocked in some sandboxed iframes (e.g. Meta).
+          if (url.startsWith("data:")) {
+            const base64 = url.split(",")[1];
+            const binaryStr = atob(base64);
+            const bytes = new Uint8Array(binaryStr.length);
+            for (let i = 0; i < binaryStr.length; i++) {
+              bytes[i] = binaryStr.charCodeAt(i);
+            }
+            let jsonText;
+            if (typeof TextDecoder !== "undefined") {
+              // TextDecoder handles UTF-8 BOM stripping automatically.
+              jsonText = new TextDecoder("utf-8").decode(bytes);
+            } else {
+              // Fallback for older webviews lacking TextDecoder.
+              jsonText = decodeURIComponent(escape(binaryStr));
+            }
+            if (jsonText.charCodeAt(0) === 0xfeff) {
+              jsonText = jsonText.slice(1);
+            }
+            return JSON.parse(jsonText);
+          }
+          const res = await fetch(url);
+          return await res.json();
+        };
+
+        // Audio setup (non-critical – sandbox may block Audio constructor)
+        try {
+          bgAudio = new Audio(ASSETS.bgMusic);
+          bgAudio.loop = true;
+          bgAudio.preload = "auto";
+          bgAudio.playsInline = true;
+
+          jumpAudio = new Audio(ASSETS.jumpSound);
+          jumpAudio.preload = "auto";
+          jumpAudio.playsInline = true;
+        } catch (e) {
+          console.log("Audio init skipped (sandbox restriction):", e);
+          bgAudio = null;
+          jumpAudio = null;
+        }
+
+        // Textures — loaded via new Image() instead of PIXI.Assets.load()
+        // because Meta's CSP blocks fetch() on data: URLs, which PixiJS uses
+        // internally when loading embedded base64 assets.
+        const loadTexture = (url) =>
+          new Promise((resolve, reject) => {
+            const img = new window.Image();
+            img.onload = () => resolve(PIXI.Texture.from(img));
+            img.onerror = (e) => reject(new Error("Failed to load texture: " + url.slice(0, 60)));
+            img.src = url;
+          });
+
+        const [bgTex, shelfTex, ballTex, chairTex, imposterImgTex, dustImgTex] =
+          await Promise.all([
+            loadTexture(ASSETS.bg),
+            loadTexture(ASSETS.shelf),
+            loadTexture(ASSETS.ball),
+            loadTexture(ASSETS.chair),
+            loadTexture(ASSETS.imposterImg),
+            loadTexture(ASSETS.dustImg),
+          ]);
+
+        const textures = {
+          bg: bgTex,
+          shelf: shelfTex,
+          ball: ballTex,
+          chair: chairTex,
+          imposterImg: imposterImgTex,
+          dustImg: dustImgTex,
+        };
+
+        // Parse SpriteSheets
+        const imposterJson = await fetchJson(ASSETS.imposterData);
+        const imposterSheet = new PIXI.Spritesheet(
+          textures.imposterImg,
+          imposterJson,
+        );
+        await imposterSheet.parse();
+
+        const dustJson = await fetchJson(ASSETS.dustData);
+        const dustSheet = new PIXI.Spritesheet(textures.dustImg, dustJson);
+        await dustSheet.parse();
+
+        ASSETS.loaded = {
+          textures,
+          imposterSheet,
+          dustSheet,
+        };
+      }
+
+      function createScene() {
+        gameScene = new PIXI.Container();
+        app.stage.addChild(gameScene);
+
+        // Background
+        bgSprite = new PIXI.TilingSprite(
+          ASSETS.loaded.textures.bg,
+          app.screen.width,
+          app.screen.height,
+        );
+        gameScene.addChild(bgSprite);
+
+        // World Container for scrolling elements
+        worldContainer = new PIXI.Container();
+        gameScene.addChild(worldContainer);
+
+        // Shelf
+        shelf = new PIXI.Sprite(ASSETS.loaded.textures.shelf);
+        shelf.anchor.set(0.5, 0);
+        worldContainer.addChild(shelf);
+
+        // Ball
+        ball = new PIXI.Sprite(ASSETS.loaded.textures.ball);
+        ball.anchor.set(0.5, 1);
+        worldContainer.addChild(ball);
+
+        // Chair
+        chair = new PIXI.Sprite(ASSETS.loaded.textures.chair);
+        chair.anchor.set(0.5, 1);
+        worldContainer.addChild(chair);
+
+        // Imposter - Idle
+        const impTextures = Object.values(ASSETS.loaded.imposterSheet.textures);
+        imposter = new PIXI.AnimatedSprite(impTextures);
+        imposter.anchor.set(0.5, 0.5);
+        imposter.animationSpeed = 0.2;
+        imposter.play();
+        worldContainer.addChild(imposter);
+
+        // Dust
+        const dustTextures = Object.values(ASSETS.loaded.dustSheet.textures);
+        dustAnim = new PIXI.AnimatedSprite(dustTextures);
+        dustAnim.anchor.set(0.5, 0.5);
+        dustAnim.animationSpeed = 0.5;
+        dustAnim.loop = false;
+        dustAnim.visible = false;
+        worldContainer.addChild(dustAnim);
+
+      }
+
+      function handleResize() {
+        const w = app.screen.width;
+        const h = app.screen.height;
+        const isPortrait = h > w;
+
+        // Background sizing
+        bgSprite.width = w;
+        bgSprite.height = h;
+
+        const bgTex = ASSETS.loaded.textures.bg;
+        const bgScale = (h / bgTex.height) * 1.08;
+        const bgScaledHeight = bgTex.height * bgScale;
+        const bgVerticalBias = (bgScaledHeight - h) * 0.35;
+        bgSprite.tileScale.set(bgScale);
+        bgSprite.tilePosition.y = h - bgScaledHeight + bgVerticalBias;
+
+        // Determine safe area scales
+        const gameScale = isPortrait ? w / 800 : h / 800; // arbitrary base dimension for scale reference
+        const isSmallWidthDevice = w <= 480;
+        const objectScaleBoost = isSmallWidthDevice ? 1.25 : 1;
+        const ballScaleBoost = isSmallWidthDevice ? 1.45 : 1;
+
+        const floorY = h * 0.85; // Floor level
+
+        shelf.scale.set(gameScale * 1.5 * objectScaleBoost);
+        shelf.scale.x *= 0.7; // Make shelf narrower
+        ball.scale.set(gameScale * 1.2 * ballScaleBoost);
+        chair.scale.set(gameScale * 1.5 * objectScaleBoost);
+        imposter.scale.set(gameScale * 1.5 * objectScaleBoost);
+        dustAnim.scale.set(gameScale * 2);
+
+        // Position Logic for Scrolling
+        // The idea is we space them out wider than the screen.
+        // Let's say:
+        // Shelf is at screen left initially (e.g. 20% of screen)
+        // Ball is further out (e.g. 90% or 100% of screen width relative to start)
+        // Chair is even further (e.g. 180% of screen width)
+
+        // Reset world container position if game hasn't started
+        if (!gameStarted) {
+          worldContainer.x = 0;
+
+          if (ctaCard) {
+            ctaCard.visible = false;
+          }
+
+          // Keep shelf fully in frame with a small left margin
+          const shelfLeftMargin = isSmallWidthDevice ? w * 0.08 : w * 0.03;
+          shelf.x = shelf.width * 0.5 + shelfLeftMargin;
+          shelf.y = h * 0.47;
+
+          // Ball at 85% width (mostly visible or just off edge depending on aspect)
+          ball.x = w * 0.85;
+          ball.y = floorY;
+
+          // Chair at 150% width (offscreen)
+          chair.x = w * 1.5;
+          chair.y = floorY;
+
+          // Imposter sits on shelf
+          const imposterYOffset = 18 * gameScale;
+          const imposterCenterOffset = imposter.height * 0.5;
+          const imposterForwardOffset = shelf.width * 0.1;
+          imposter.x = shelf.x + imposterForwardOffset;
+          imposter.y = shelf.y + imposterYOffset - imposterCenterOffset;
+        } else {
+          // In a real game loop we'd update positions based on camera, but for this simple ad
+          // allow resize to just snap objects to relative positions if we wanted.
+          // But since we are animating absolute positions, resize might break the animation mid-jump.
+          // We'll trust the GSAP tweens to handle the destination X values,
+          // but we might need to update Y floors if height changes drastically.
+          // Simplification: updating floors only if not jumping
+          // (Skipping complex mid-jump resize logic for this brief)
+        }
+      }
+
+      function handleInteraction() {
+        // After game ends, any tap triggers the store redirect
+        // (ensures FbPlayableAd.onCTAClick() fires).
+        if (canRedirect) {
+          handleStoreRedirect();
+          return;
+        }
+
+        if (!gameStarted) {
+          startGame();
+        }
+      }
+
+      function startGame() {
+        if (gameStarted) return;
+        gameStarted = true;
+
+        // Audio policy compliance
+        playBackgroundAudio();
+        playJumpAudio();
+
+        const w = app.screen.width;
+        const h = app.screen.height;
+        const gameScale = h > w ? w / 800 : h / 800;
+
+        // Target positions (World Coordinates)
+        const shelfX = shelf.x;
+        const floorY = h * 0.85;
+
+        const imposterYOffset = 18 * gameScale;
+        const imposterCenterOffset = imposter.height * 0.5; // Offset for center anchor
+
+        // Ball is at w * 0.85 world-space
+        const ballX = ball.x;
+        const ballTopY =
+          floorY - ball.height * 0.95 + imposterYOffset - imposterCenterOffset;
+
+        // Chair is at w * 1.5 world-space
+        const chairX = chair.x;
+        const chairTopY =
+          floorY - chair.height + imposterYOffset - imposterCenterOffset;
+
+        const jumpHeight1 = imposter.y - 200 * gameScale; // Reduced height for first jump
+        const jumpHeight2 = ballTopY - 500 * gameScale; // Increased height for second jump
+
+        const tl = gsap.timeline();
+
+        // CAMERA SCROLL CALCULATIONS
+        // We want to keep the "center of action" somewhat centered.
+        // After Jump 1, Imposter is at ballX (0.85w).
+        // If we want ballX to appear at, say, 0.5w on screen, we need:
+        // worldContainer.x = 0.5w - ballX = 0.5w - 0.85w = -0.35w
+        const scrollTarget1 = w * 0.5 - ballX;
+
+        // After Jump 2, Imposter is at chairX (1.5w).
+        // If we want chairX to appear at 0.5w on screen:
+        // worldContainer.x = 0.5w - chairX = 0.5w - 1.5w = -1.0w
+        const scrollTarget2 = w * 0.5 - chairX;
+
+        const jumpDur = 0.6;
+        const halfDur = jumpDur / 2;
+
+        // Jump 1 - Shelf to Ball
+        tl.to(imposter, { x: ballX, duration: jumpDur, ease: "linear" }, 0);
+        tl.to(
+          imposter,
+          { y: jumpHeight1, duration: halfDur, ease: "power2.out" },
+          0,
+        );
+        tl.to(
+          imposter,
+          { y: ballTopY, duration: halfDur, ease: "power2.in" },
+          halfDur,
+        );
+
+        // Scroll World during Jump 1
+        tl.to(
+          worldContainer,
+          { x: scrollTarget1, duration: jumpDur, ease: "power1.inOut" },
+          0,
+        );
+        // Parallax BG
+        tl.to(
+          bgSprite.tilePosition,
+          {
+            x: -(ballX - shelfX) * 0.5,
+            duration: jumpDur,
+            ease: "power1.inOut",
+          },
+          0,
+        );
+
+        // Rotation during Jump 1 (0 to 360 degrees - 1 full rotation)
+        tl.to(
+          imposter,
+          { rotation: Math.PI * 2, duration: jumpDur, ease: "none" },
+          0,
+        );
+
+        // Imposter squish reaction on ball impact
+        const origImpScaleY = imposter.scale.y;
+        const origImpScaleX = imposter.scale.x;
+
+        tl.to(
+          imposter.scale,
+          {
+            y: origImpScaleY * 0.8,
+            x: origImpScaleX * 1.2,
+            duration: 0.1,
+            yoyo: true,
+            repeat: 1,
+            ease: "power1.inOut",
+          },
+          jumpDur - 0.05,
+        );
+
+        // Ball squish reaction
+        const origBallScaleY = ball.scale.y;
+        const origBallScaleX = ball.scale.x;
+        const origBallX = ball.x;
+
+        // Squish
+        tl.to(
+          ball.scale,
+          {
+            y: origBallScaleY * 0.7,
+            x: origBallScaleX * 1.15,
+            duration: 0.1,
+            yoyo: true,
+            repeat: 1,
+            ease: "power1.inOut",
+          },
+          jumpDur - 0.05,
+        );
+
+        const jump2Start = jumpDur;
+
+        // Jump 2 - Ball to Chair
+        tl.to(
+          imposter,
+          { x: chairX, duration: jumpDur, ease: "linear" },
+          jump2Start,
+        );
+        tl.to(
+          imposter,
+          { y: jumpHeight2, duration: halfDur, ease: "power2.out" },
+          jump2Start,
+        );
+        tl.to(
+          imposter,
+          { y: chairTopY, duration: halfDur, ease: "power2.in" },
+          jump2Start + halfDur,
+        );
+
+        // Scroll World during Jump 2
+        tl.to(
+          worldContainer,
+          { x: scrollTarget2, duration: jumpDur, ease: "power1.inOut" },
+          jump2Start,
+        );
+        // Parallax BG
+        tl.to(
+          bgSprite.tilePosition,
+          {
+            x: -(chairX - shelfX) * 0.5,
+            duration: jumpDur,
+            ease: "power1.inOut",
+          },
+          jump2Start,
+        );
+
+        // Rotation during Jump 2 (360 to 1080 degrees - 2 full rotations)
+        tl.to(
+          imposter,
+          { rotation: Math.PI * 2 * 3, duration: jumpDur, ease: "none" },
+          jump2Start,
+        );
+        tl.set(imposter, { rotation: 0 }, jump2Start + jumpDur);
+
+        // Ball kickback physics (shift left when jumping off)
+        tl.to(
+          ball,
+          { x: origBallX - 50 * gameScale, duration: 0.3, ease: "power1.out" },
+          jump2Start,
+        );
+        tl.to(
+          ball,
+          { x: origBallX, duration: 1.5, ease: "elastic.out(1, 0.3)" },
+          jump2Start + 0.3,
+        );
+        tl.to(
+          ball,
+          { rotation: -0.5, duration: 0.3, ease: "power1.out" },
+          jump2Start,
+        );
+        tl.to(
+          ball,
+          { rotation: 0, duration: 1.5, ease: "elastic.out(1, 0.3)" },
+          jump2Start + 0.3,
+        );
+
+        // Second jump sound
+        tl.call(
+          () => {
+            playJumpAudio();
+          },
+          [],
+          jump2Start,
+        );
+
+        // Landing effect
+        tl.call(
+          () => {
+            dustAnim.x = imposter.x;
+            dustAnim.y = imposter.y + imposterCenterOffset; // Adjust dust to feet
+            dustAnim.visible = true;
+            dustAnim.gotoAndPlay(0);
+            dustAnim.onComplete = () => {
+              dustAnim.visible = false;
+            };
+            canRedirect = true;
+            if (ctaCard) {
+              ctaCard.visible = true;
+            }
+          },
+          [],
+          jump2Start + jumpDur,
+        );
+      }
+
+      // Inline script at end of body: DOMContentLoaded has already fired
+      // by the time this runs. Check readyState and start immediately,
+      // or fall back to the event for edge-case environments.
+      function startUp() {
+        init();
+        setTimeout(function () {
+          var btn = document.getElementById("cta-btn");
+          if (btn) btn.classList.add("visible");
+        }, 1500);
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", startUp);
+      } else {
+        startUp();
+      }
+    </script>
+  </body>
+</html>
